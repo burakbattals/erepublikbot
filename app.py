@@ -105,7 +105,7 @@ def send_tg(text):
 # de telefondan da acilsa, hangi cihaz olursa olsun AYNI veriyi okur/yazar.
 # Kilit de burada, gercek bir threading.Lock ile ATOMIK - tarayici tarafinda
 # yasadigimiz "iki taraf da ayni anda kilidi aldi" yarisi burada olusmaz.
-_rw_state = {"alerted": {}, "history": {}, "cycles": {}, "occ": {}, "bootstrapped": False}
+_rw_state = {"alerted": {}, "history": {}, "cycles": {}, "occ": {}, "dbg": {}, "bootstrapped": False}
 _rw_state_lock = threading.Lock()
 _rw_scan_lock = {"owner": None, "ts": 0}
 _rw_scan_lock_guard = threading.Lock()
@@ -130,6 +130,8 @@ def set_rw_state():
             _rw_state["cycles"] = body["cycles"]
         if "occ" in body:
             _rw_state["occ"] = body["occ"]
+        if "dbg" in body:
+            _rw_state["dbg"] = body["dbg"]
         if "bootstrapped" in body:
             _rw_state["bootstrapped"] = body["bootstrapped"]
     _rw_persist()   # kilit DISINDA: icinde kendi kilidini aliyor
@@ -837,7 +839,7 @@ def _rw_load():
         with open(RW_FILE, encoding="utf-8") as fh:
             d = _json.load(fh)
         with _rw_state_lock:
-            for k in ("alerted", "history", "cycles", "occ"):
+            for k in ("alerted", "history", "cycles", "occ", "dbg"):
                 if isinstance(d.get(k), dict):
                     _rw_state[k] = d[k]
             _rw_state["bootstrapped"] = bool(d.get("bootstrapped"))
