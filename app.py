@@ -286,6 +286,11 @@ def bot_loop():
 
     # --- ZAMANLAMA (Render Environment'tan degistirilebilir) ---
     JOB_CHECK_INTERVAL = int(os.environ.get("JOB_CHECK_INTERVAL_SEC", "1800"))   # 30 dakika
+    # Is ilani filtreleri/esikleri (panelden degistirilebilir). Varsayilanlar ESKI davranisla ayni: mesai >= 3, maas esigi yok,
+    # yuzde esigi yok (en yuksek net maas HER degistiginde bildirilir).
+    JOB_MIN_OVERTIME = float(os.environ.get("JOB_MIN_OVERTIME", "3"))
+    JOB_MIN_NET = float(os.environ.get("JOB_MIN_NET", "0"))
+    JOB_RISE_PCT = float(os.environ.get("JOB_RISE_PCT", "0"))
     ITEM_CHECK_INTERVAL = int(os.environ.get("ITEM_CHECK_INTERVAL_SEC", "120"))  # urun kontrol araligi VARSAYILANI (2 dk); urun bazinda panelden degisir
     LOOP_TICK = 30  # ana dongu her 30 saniyede bir "sirasi geldi mi" diye bakar
 
@@ -403,6 +408,17 @@ def bot_loop():
                 "max_price": ITEM_MAX_PRICE.get(_lb, 0) or 0, "slow_pct": SLOW_DROP_PERCENT, "energy": ITEM_ENERGY.get(_lb, 0),
             }
             _item_cfg[_lb] = dict(_item_default[_lb])
+    with _item_cfg_lock:
+        _job_default.clear()
+        _job_default.update({"enabled": True, "interval": JOB_CHECK_INTERVAL, "min_overtime": JOB_MIN_OVERTIME,
+                             "min_net": JOB_MIN_NET, "rise_pct": JOB_RISE_PCT})
+        _job_cfg.clear()
+        _job_cfg.update(_job_default)
+    with _item_cfg_lock:                                  # fabrika varsayilanlarinin anlik goruntusu (kullanici varsayilanlari yuklenmeden once)
+        _item_code_default.clear()
+        _item_code_default.update({lb: dict(d) for lb, d in _item_default.items()})
+        _job_code_default.clear()
+        _job_code_default.update(_job_default)
     _watch_cfg_load()
 
     HDR = {
@@ -449,15 +465,23 @@ def bot_loop():
         return rows
 
     # ---------------- IS ILANLARI ----------------
+    # rise_pct = 0 iken: son kontroldeki en yuksek net maas (ESKI davranis). rise_pct > 0 iken: alarm TABAN seviyesi
+    # (dususte asagi takip eder, yavas artislar birikir; taban + %rise_pct asilinca bildirir).
     last_top_net_salary = {"value": None}
+    job_state = {"gone": False}   # min maas filtresi acikken: filtreye uyan ilan kalmadi mi (yeniden cikinca bildirilir)
 
     def check_jobs():
+        st = _job_status
         try:
+            with _item_cfg_lock:
+                cfg = dict(_job_cfg)
             rows = fetch_table_rows(JOB_URL)
             if DEBUG:
                 print(f"[TANI] Is ilanlari - satir sayisi: {len(rows)}")
 
             best = None  # (net_salary, name, gross, overtime, link)
+            parsed = 0
+            cand = 0
             for tds in rows:
                 if len(tds) < 6:
                     continue
@@ -471,34 +495,79 @@ def bot_loop():
 
                 if net is None:
                     continue
+                parsed += 1
                 overtime_num = parse_number(overtime)
-                if overtime_num is None or overtime_num < 3:
-                    # Mesai en az 3 olmayan ilanlari hic degerlendirmeye almiyoruz.
+                if overtime_num is None or overtime_num < cfg["min_overtime"]:
+                    # Mesai esigin altinda olan ilanlari hic degerlendirmeye almiyoruz.
                     continue
+                if cfg["min_net"] > 0 and net < cfg["min_net"]:
+                    continue  # minimum net maas esiginin altindaki ilanlar hesaba girmez
+                cand += 1
                 if best is None or net > best[0]:
                     best = (net, name, gross, overtime, job_link)
 
+            st.update(checked_at=time.time(), rows=parsed, candidates=cand, checks=st.get("checks", 0) + 1)
             if not best:
                 print("[TANI] Is ilanlari tablosu parse edilemedi (satir bulunamadi).")
+                st.update(ok=parsed > 0, error="" if parsed > 0 else "tablo okunamadi", top=None)
+                if parsed > 0 and cfg["min_net"] > 0:      # tablo okundu ama filtreye uyan ilan yok: taban sifirlanir
+                    last_top_net_salary["value"] = None
+                    job_state["gone"] = True
                 return
 
             net_salary, name, gross, overtime, job_link = best
+            st.update(ok=True, error="", top={"net": net_salary, "gross": gross, "name": name, "overtime": overtime, "link": job_link})
             if DEBUG:
                 print(f"[TANI] En yuksek net maas: {net_salary} ({name})")
 
-            if last_top_net_salary["value"] is not None and net_salary != last_top_net_salary["value"]:
+            last = last_top_net_salary["value"]
+            pct = cfg["rise_pct"]
+            kind = None
+            if last is None:
+                if job_state["gone"] and cfg["min_net"] > 0:
+                    kind = "cikti"                          # filtreye uyan ilan yoktu, simdi var
+            elif pct <= 0:
+                if net_salary != last:
+                    kind = "degisti"                        # ESKI davranis: artis ya da dusus fark etmez
+            elif last > 0 and net_salary >= last * (1 + pct / 100) - 1e-9:     # kayan nokta payi: tam esikte (90 -> 99, %10) kacirma
+                kind = "artis"                              # tabanin en az %pct ustune cikti
+
+            if kind == "degisti":
                 msg = (f"IS ILANI DEGISTI!\n"
                        f"Yeni en yuksek net maas: {net_salary:.2f}\n"
                        f"Isveren: {name}\n"
                        f"Brut: {gross:.2f} | Net: {net_salary:.2f}\n"
                        f"Mesai: {overtime}\n"
                        f"Link: {job_link}")
+            elif kind == "artis":
+                msg = (f"IS ILANI ARTTI!\n"
+                       f"Yeni en yuksek net maas: {net_salary:.2f} (%{(net_salary / last - 1) * 100:.1f} artis, esik: %{pct:g})\n"
+                       f"Isveren: {name}\n"
+                       f"Brut: {gross:.2f} | Net: {net_salary:.2f}\n"
+                       f"Mesai: {overtime}\n"
+                       f"Link: {job_link}")
+            elif kind == "cikti":
+                msg = (f"UYGUN IS ILANI CIKTI!\n"
+                       f"Net maas: {net_salary:.2f} (min esik: {cfg['min_net']:g})\n"
+                       f"Isveren: {name}\n"
+                       f"Brut: {gross:.2f} | Net: {net_salary:.2f}\n"
+                       f"Mesai: {overtime}\n"
+                       f"Link: {job_link}")
+            if kind:
                 send_tg(msg)
                 print(f"IS ILANI ALARMI GONDERILDI: {net_salary}")
+                st["last_alert"] = {"kind": kind, "at": time.time(), "net": net_salary}
 
-            last_top_net_salary["value"] = net_salary
+            if pct <= 0:
+                last_top_net_salary["value"] = net_salary    # eski davranis: her kontrolde guncelle
+            elif last is None or kind:
+                last_top_net_salary["value"] = net_salary    # ilk deger / alarm sonrasi yeni taban
+            elif net_salary < last:
+                last_top_net_salary["value"] = net_salary    # dususte taban asagi iner; yavas artislar birikir
+            job_state["gone"] = False
         except Exception as e:
             print(f"Is ilanlari kontrol hatasi: {e}")
+            st.update(checked_at=time.time(), ok=False, error=str(e)[:120])
 
     # ---------------- URUN FIYATLARI ----------------
     last_lowest_price = {}  # label -> fiyat
@@ -562,7 +631,7 @@ def bot_loop():
             if label in last_lowest_price:
                 baseline = last_lowest_price[label]
                 threshold_price = baseline * (1 - drop_pct_threshold / 100)
-                if baseline > 0 and price <= threshold_price:
+                if drop_pct_threshold > 0 and baseline > 0 and price <= threshold_price:     # esik 0 = % alarmi kapali
                     drop_pct = (1 - price / baseline) * 100
                     msg = (f"FIYAT DUSTU: {label}\n"
                            f"Onceki en dusuk: {baseline:.2f}\n"
@@ -679,7 +748,9 @@ def bot_loop():
         try:
             now = time.time()
 
-            if now - last_job_check >= JOB_CHECK_INTERVAL:
+            with _item_cfg_lock:
+                _jc = dict(_job_cfg)
+            if _jc["enabled"] and now - last_job_check >= _jc["interval"]:
                 check_jobs()
                 last_job_check = now
 
@@ -1365,7 +1436,7 @@ def ledger_buy():
 # Yalnizca VARSAYILANDAN FARKLI degerler dosyaya yazilir (+ Gist yedegi); yeni urun eklenirse varsayilanla gelir.
 WATCH_CFG_FILE = os.environ.get("WATCH_CFG_FILE", "/tmp/watch_cfg.json")
 WATCH_FIELDS = {                 # alan -> (alt, ust)   (0 = kapali olan alanlarda 0 gecerli)
-    "interval": (60, 3600), "drop_pct": (0.1, 90.0), "min_qty": (0, 10_000_000),
+    "interval": (60, 3600), "drop_pct": (0.0, 90.0), "min_qty": (0, 10_000_000),     # drop_pct 0 = "dusus %" alarmi kapali
     "max_price": (0, 1e9), "slow_pct": (0, 90.0), "energy": (0, 1e6),
 }
 _item_cfg = {}                   # label -> gecerli ayarlar
@@ -1373,6 +1444,14 @@ _item_default = {}               # label -> varsayilan ayarlar
 _item_status = {}                # label -> son durum (fiyat, kontrol zamani, son alarm ...)
 _item_cfg_lock = threading.Lock()
 _item_hb = [0.0]                 # urun zamanlayicisinin son calisma zamani (panelde "calisiyor mu")
+JOB_FIELDS = {                   # is ilani ayarlari: alan -> (alt, ust)
+    "interval": (60, 86400), "min_overtime": (0, 1000), "min_net": (0, 1e9), "rise_pct": (0, 1000),
+}
+_job_cfg = {}                    # is ilani: gecerli ayarlar
+_job_default = {}                # is ilani: varsayilanlar
+_job_status = {}                 # is ilani: son durum
+_item_code_default = {}          # label -> KOD/env varsayilani (fabrika); kullanici varsayilani bunun ustune biner
+_job_code_default = {}
 _item_step_ref = [None]          # (test icin) tek bir zamanlama turunu calistiran fonksiyon
 
 
@@ -1405,10 +1484,52 @@ def _watch_clean(patch):
             if k == "slow_pct" and 0 < x < 0.5:
                 errs.append("slow_pct: 0 (kapali) ya da en az 0.5 olmali")
                 continue
+            if k == "drop_pct" and 0 < x < 0.1:
+                errs.append("drop_pct: 0 (kapali) ya da en az 0.1 olmali")
+                continue
             clean[k] = int(round(x)) if k == "interval" else x
         elif k != "url":
             errs.append(f"{k}: bilinmeyen alan")
     return clean, errs
+
+
+def _job_clean(patch):
+    """Is ilani ayar degisikliklerini dogrular. -> (temiz_sozluk, hata_listesi)"""
+    clean, errs = {}, []
+    if not isinstance(patch, dict):
+        return clean, ["gecersiz govde"]
+    for k, v in patch.items():
+        if k == "enabled":
+            if isinstance(v, bool):
+                clean[k] = v
+            elif v in (0, 1, "0", "1", "true", "false"):
+                clean[k] = v in (1, "1", "true")
+            else:
+                errs.append("enabled: acik/kapali olmali")
+        elif k in JOB_FIELDS:
+            if isinstance(v, bool):
+                errs.append(f"{k}: sayi olmali")
+                continue
+            try:
+                x = float(v)
+            except (TypeError, ValueError):
+                errs.append(f"{k}: sayi olmali")
+                continue
+            lo, hi = JOB_FIELDS[k]
+            if not (x == x) or x < lo or x > hi:
+                errs.append(f"{k}: {lo:g} ile {hi:g} arasinda olmali")
+                continue
+            if k == "rise_pct" and 0 < x < 0.1:
+                errs.append("rise_pct: 0 (her degisim) ya da en az 0.1 olmali")
+                continue
+            clean[k] = int(round(x)) if k == "interval" else x
+        else:
+            errs.append(f"{k}: bilinmeyen alan")
+    return clean, errs
+
+
+def _job_overrides():
+    return {k: v for k, v in _job_cfg.items() if v != _job_default.get(k)}
 
 
 def _watch_overrides():
@@ -1421,10 +1542,25 @@ def _watch_overrides():
     return out
 
 
+def _watch_defaults_diff():
+    out = {}
+    for lb, d in _item_default.items():
+        c = _item_code_default.get(lb, {})
+        diff = {k: v for k, v in d.items() if k != "url" and v != c.get(k)}
+        if diff:
+            out[lb] = diff
+    return out
+
+
+def _job_defaults_diff():
+    return {k: v for k, v in _job_default.items() if v != _job_code_default.get(k)}
+
+
 def _watch_cfg_save():
     try:
         with _item_cfg_lock:
-            data = {"v": 1, "ts": time.time(), "overrides": _watch_overrides()}
+            data = {"v": 2, "ts": time.time(), "defaults": _watch_defaults_diff(), "jobs_defaults": _job_defaults_diff(),
+                    "overrides": _watch_overrides(), "jobs": _job_overrides()}
         tmp = WATCH_CFG_FILE + ".tmp"
         with open(tmp, "w") as f:
             _json.dump(data, f)
@@ -1444,15 +1580,38 @@ def _watch_cfg_load():
     except Exception as e:
         print(f"[TAKIP] ayar yukleme hatasi: {e}")
         return
-    n = 0
+    migrate = int(data.get("v", 1)) < 2        # eski (v1) dosya: kayitli degisiklikler ilk acilista VARSAYILAN olur
+    n = nd = 0
     with _item_cfg_lock:
-        for lb, patch in (data.get("overrides") or {}).items():
+        for lb, patch in (data.get("defaults") or {}).items():             # 1) kullanici varsayilanlari
+            if lb in _item_default:
+                clean, _ = _watch_clean(patch)
+                if clean:
+                    _item_default[lb].update(clean)
+                    _item_cfg[lb].update(clean)
+                    nd += 1
+        jd, _ = _job_clean(data.get("jobs_defaults") or {})
+        if jd:
+            _job_default.update(jd)
+            _job_cfg.update(jd)
+        for lb, patch in (data.get("overrides") or {}).items():            # 2) varsayilanin ustundeki degisiklikler
             if lb in _item_cfg:
                 clean, _ = _watch_clean(patch)
                 if clean:
                     _item_cfg[lb].update(clean)
                     n += 1
-    print(f"[TAKIP] {n} urun icin kayitli ayar yuklendi.")
+        jclean, _ = _job_clean(data.get("jobs") or {})
+        if jclean:
+            _job_cfg.update(jclean)
+        if migrate:                                                         # mevcut ayarlar artik varsayilan
+            for lb in _item_cfg:
+                _item_default[lb] = dict(_item_cfg[lb])
+            _job_default.clear()
+            _job_default.update(_job_cfg)
+    print(f"[TAKIP] kayitli ayar yuklendi: {nd} urun varsayilani, {n} urun degisikligi" + (f"; is ilani: {sorted(jclean)}" if jclean else "")
+          + ("; ESKI KAYIT -> mevcut ayarlar varsayilan yapildi" if migrate else "") + ".")
+    if migrate:
+        _watch_cfg_save()
 
 
 def _watch_state():
@@ -1463,8 +1622,11 @@ def _watch_state():
             items.append(dict(cfg, label=lb, default={k: d.get(k) for k in list(WATCH_FIELDS) + ["enabled"]},
                               modified=any(cfg.get(k) != d.get(k) for k in cfg if k != "url"),
                               status=dict(_item_status.get(lb) or {})))
-        return {"ok": True, "now": time.time(), "heartbeat": _item_hb[0], "items": items,
-                "limits": {k: list(v) for k, v in WATCH_FIELDS.items()}, "site_refresh_sec": 120}
+        job = dict(_job_cfg, default=dict(_job_default), modified=_job_cfg != _job_default, status=dict(_job_status))
+        return {"ok": True, "now": time.time(), "heartbeat": _item_hb[0], "items": items, "job": job,
+                "limits": {k: list(v) for k, v in WATCH_FIELDS.items()},
+                "job_limits": {k: list(v) for k, v in JOB_FIELDS.items()}, "site_refresh_sec": 120,
+                "user_defaults": bool(_watch_defaults_diff() or _job_defaults_diff())}
 
 
 @app.route('/watch-config', methods=['GET', 'POST'])
@@ -1491,13 +1653,35 @@ def watch_config():
                     errors[lb] = errs
                 plan.setdefault(lb, {}).update(clean)
             reset = labels if body.get("reset_all") else [lb for lb in (body.get("reset") or []) if lb in _item_cfg]
+            jplan = {}
+            if "jobs" in body:                                          # is ilani ayarlari
+                jplan, jerrs = _job_clean(body["jobs"])
+                if jerrs:
+                    errors["jobs"] = jerrs
             if errors:                                                  # ATOMIK: hata varsa hicbir sey degismez
                 return jsonify({"ok": False, "errors": errors}), 400
+            if body.get("reset_jobs") or body.get("reset_all"):
+                _job_cfg.clear()
+                _job_cfg.update(_job_default)
+            _job_cfg.update(jplan)
             for lb in reset:
                 _item_cfg[lb] = dict(_item_default[lb])
             for lb, patch in plan.items():
                 if lb not in reset or patch:
                     _item_cfg[lb].update(patch)
+            if body.get("factory_reset"):                               # kod/env varsayilanlarina don (kullanici varsayilanlari silinir)
+                for lb in _item_cfg:
+                    _item_default[lb] = dict(_item_code_default[lb])
+                    _item_cfg[lb] = dict(_item_default[lb])
+                _job_default.clear()
+                _job_default.update(_job_code_default)
+                _job_cfg.clear()
+                _job_cfg.update(_job_default)
+            elif body.get("make_default"):                              # mevcut ayarlar YENI varsayilan olur
+                for lb in _item_cfg:
+                    _item_default[lb] = dict(_item_cfg[lb])
+                _job_default.clear()
+                _job_default.update(_job_cfg)
         _watch_cfg_save()
     return jsonify(_watch_state())
 
