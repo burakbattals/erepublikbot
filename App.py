@@ -1850,8 +1850,10 @@ def _watch_clean(patch):
             if k == "drop_pct" and 0 < x < 0.1:
                 errs.append("drop_pct: 0 (kapali) ya da en az 0.1 olmali")
                 continue
-                            if k == "interval" and FORCE_ITEM_INTERVAL > 0:
-                clean[k] = FORCE_ITEM_INTERVAL
+                                        if k == "interval" and FORCE_ITEM_INTERVAL > 0:
+                requested = int(round(x))
+                # FORCE değerinden küçük değer girilirse FORCE'a yükselt (minimum sınır)
+                clean[k] = max(requested, FORCE_ITEM_INTERVAL)
                 continue
             clean[k] = int(round(x)) if k == "interval" else x
         elif k != "url":
@@ -1933,12 +1935,16 @@ def _watch_cfg_save():
 
 
 def _watch_cfg_load():
-        if FORCE_ITEM_INTERVAL > 0:
+            if FORCE_ITEM_INTERVAL > 0:
         with _item_cfg_lock:
             for _lb in _item_cfg:
-                _item_cfg[_lb]["interval"] = FORCE_ITEM_INTERVAL
-                _item_default[_lb]["interval"] = FORCE_ITEM_INTERVAL
-        print(f"[TAKIP] FORCE_ITEM_INTERVAL_SEC={FORCE_ITEM_INTERVAL} uygulandı (panel interval ayarı kilitli).")
+                # Mevcut interval FORCE'tan küçükse FORCE'a yükselt
+                if _item_cfg[_lb].get("interval", 0) < FORCE_ITEM_INTERVAL:
+                    _item_cfg[_lb]["interval"] = FORCE_ITEM_INTERVAL
+                # Varsayılan da aynı şekilde
+                if _item_default[_lb].get("interval", 0) < FORCE_ITEM_INTERVAL:
+                    _item_default[_lb]["interval"] = FORCE_ITEM_INTERVAL
+        print(f"[TAKIP] FORCE_ITEM_INTERVAL_SEC={FORCE_ITEM_INTERVAL} minimum interval olarak uygulandı (panel daha büyük değer girebilir).")
     try:
         _cloud_restore(WATCH_CFG_FILE, CLOUD_NAMES["WATCH"])
         with open(WATCH_CFG_FILE) as f:
