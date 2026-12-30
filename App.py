@@ -1799,6 +1799,7 @@ def ledger_buy():
 
 WATCH_CFG_FILE = os.environ.get("WATCH_CFG_FILE", "/tmp/watch_cfg.json")
 FORCE_ITEM_INTERVAL = int(os.environ.get("FORCE_ITEM_INTERVAL_SEC", "0") or "0")
+TOTAL_BANDWIDTH_BUDGET_MB = float(os.environ.get("TOTAL_BANDWIDTH_BUDGET_MB", "0") or "0")
 WATCH_FIELDS = {
     "interval": (60, 3600), "drop_pct": (0.0, 90.0), "min_qty": (0, 10_000_000),
     "max_price": (0, 1e9), "slow_pct": (0, 90.0), "energy": (0, 1e6),
@@ -1818,7 +1819,27 @@ _item_code_default = {}
 _job_code_default = {}
 _item_step_ref = [None]
 
-
+def _estimate_monthly_bandwidth_mb():
+    """Tüm kaynakların tahmini aylık bandwidth'i (MB). Budget kontrolü için."""
+    with _item_cfg_lock:
+        items = list(_item_cfg.items())
+        job = dict(_job_cfg)
+    total_mb = 0.0
+    # HTML scraping — item'lar (75KB ortalama)
+    for lb, cfg in items:
+        if cfg.get("enabled") and cfg.get("interval", 0) > 0:
+            per_day = 86400.0 / cfg["interval"]
+            total_mb += per_day * 75.0 / 1024.0 * 30.0
+    # HTML scraping — iş ilanları (100KB)
+    if job.get("enabled") and job.get("interval", 0) > 0:
+        per_day = 86400.0 / job["interval"]
+        total_mb += per_day * 100.0 / 1024.0 * 30.0
+    # Sabit ekler:
+    total_mb += 26.0      # API activity
+    total_mb += 200.0     # Gist backup (force=False)
+    total_mb += 150.0     # Panel polling (ortalama)
+    total_mb += 5.0       # Energy/RW POST
+    return round(total_mb, 1)
 def _watch_clean(patch):
     clean, errs = {}, []
     if not isinstance(patch, dict):
@@ -1850,11 +1871,7 @@ def _watch_clean(patch):
             if k == "drop_pct" and 0 < x < 0.1:
                 errs.append("drop_pct: 0 (kapali) ya da en az 0.1 olmali")
                 continue
-                                        if k == "interval" and FORCE_ITEM_INTERVAL > 0:
-                requested = int(round(x))
-                # FORCE değerinden küçük değer girilirse FORCE'a yükselt (minimum sınır)
-                clean[k] = max(requested, FORCE_ITEM_INTERVAL)
-                continue
+                                                    # FORCE_ITEM_INTERVAL artık kullanılmıyor — panel serbest, bütçe kontrolü yeter
             clean[k] = int(round(x)) if k == "interval" else x
         elif k != "url":
             errs.append(f"{k}: bilinmeyen alan")
@@ -1922,7 +1939,24 @@ def _watch_defaults_diff():
 def _job_defaults_diff():
     return {k: v for k, v in _job_default.items() if v != _job_code_default.get(k)}
 
-
+            # Bütçe kontrolü — rollback mekanizması
+            if TOTAL_BANDWIDTH_BUDGET_MB > 0:
+                # Bandwidth hesabını yap (mevcut _item_cfg üzerinden)
+                estimated = _estimate_monthly_bandwidth_mb()
+                if estimated > TOTAL_BANDWIDTH_BUDGET_MB:
+                    # Rollback: değişiklikleri geri al
+                    _item_cfg.clear()
+                    _item_cfg.update(_snapshot_item_cfg)
+                    _job_cfg.clear()
+                    _job_cfg.update(_snapshot_job_cfg)
+                    return jsonify({
+                        "ok": False,
+                        "errors": {"_bandwidth": [
+                            f"Tahmini aylık bandwidth {estimated} MB, budget {TOTAL_BANDWIDTH_BUDGET_MB} MB aşıyor. "
+                            f"Interval'ları artırın veya birkaç item'ı kapatın. "
+                            f"(HTML için kalan: ~{TOTAL_BANDWIDTH_BUDGET_MB - 380} MB — 380 MB sabit ek.)"
+                        ]}
+                    }), 400
 def _watch_cfg_save():
     try:
         with _item_cfg_lock:
@@ -1935,16 +1969,7 @@ def _watch_cfg_save():
 
 
 def _watch_cfg_load():
-            if FORCE_ITEM_INTERVAL > 0:
-        with _item_cfg_lock:
-            for _lb in _item_cfg:
-                # Mevcut interval FORCE'tan küçükse FORCE'a yükselt
-                if _item_cfg[_lb].get("interval", 0) < FORCE_ITEM_INTERVAL:
-                    _item_cfg[_lb]["interval"] = FORCE_ITEM_INTERVAL
-                # Varsayılan da aynı şekilde
-                if _item_default[_lb].get("interval", 0) < FORCE_ITEM_INTERVAL:
-                    _item_default[_lb]["interval"] = FORCE_ITEM_INTERVAL
-        print(f"[TAKIP] FORCE_ITEM_INTERVAL_SEC={FORCE_ITEM_INTERVAL} minimum interval olarak uygulandı (panel daha büyük değer girebilir).")
+               # FORCE_ITEM_INTERVAL_SEC kaldırıldı — TOTAL_BANDWIDTH_BUDGET_MB kullanılıyor
     try:
         _cloud_restore(WATCH_CFG_FILE, CLOUD_NAMES["WATCH"])
         with open(WATCH_CFG_FILE) as f:
@@ -1997,10 +2022,16 @@ def _watch_state():
                               modified=any(cfg.get(k) != d.get(k) for k in cfg if k != "url"),
                               status=dict(_item_status.get(lb) or {})))
         job = dict(_job_cfg, default=dict(_job_default), modified=_job_cfg != _job_default, status=dict(_job_status))
+               estimated_bw = _estimate_monthly_bandwidth_mb()
         return {"ok": True, "now": time.time(), "heartbeat": _item_hb[0], "items": items, "job": job,
                 "limits": {k: list(v) for k, v in WATCH_FIELDS.items()},
                 "job_limits": {k: list(v) for k, v in JOB_FIELDS.items()}, "site_refresh_sec": 120,
-                "user_defaults": bool(_watch_defaults_diff() or _job_defaults_diff())}
+                "user_defaults": bool(_watch_defaults_diff() or _job_defaults_diff()),
+                "bandwidth": {
+                    "estimated_mb": estimated_bw,
+                    "budget_mb": TOTAL_BANDWIDTH_BUDGET_MB,
+                    "percent": round(estimated_bw / TOTAL_BANDWIDTH_BUDGET_MB * 100, 1) if TOTAL_BANDWIDTH_BUDGET_MB > 0 else 0
+                }}
 
 
 @app.route('/watch-config', methods=['GET', 'POST'])
@@ -2011,6 +2042,8 @@ def watch_config():
         body = request.get_json(force=True, silent=True) or {}
         errors, plan = {}, {}
         with _item_cfg_lock:
+                        _snapshot_item_cfg = {k: dict(v) for k, v in _item_cfg.items()}
+            _snapshot_job_cfg = dict(_job_cfg)
             labels = list(_item_cfg)
             if isinstance(body.get("all"), dict):
                 clean, errs = _watch_clean(body["all"])
