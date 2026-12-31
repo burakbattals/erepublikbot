@@ -1820,6 +1820,27 @@ _job_code_default = {}
 _item_step_ref = [None]
 
 def _estimate_monthly_bandwidth_mb():
+    def _validate_bandwidth_on_startup():
+    """Bot başlarken bandwidth budget'ı aşıyorsa interval'ları orantılı büyüt."""
+    if TOTAL_BANDWIDTH_BUDGET_MB <= 0:
+        return
+    estimated = _estimate_monthly_bandwidth_mb()
+    if estimated <= TOTAL_BANDWIDTH_BUDGET_MB:
+        print(f"[TAKIP] Başlangıç: bandwidth {estimated:.0f}/{TOTAL_BANDWIDTH_BUDGET_MB:.0f} MB OK")
+        return
+    factor = (estimated / TOTAL_BANDWIDTH_BUDGET_MB) * 1.1  # %10 safety margin
+    print(f"[TAKIP] ⚠ Başlangıç: bandwidth {estimated:.0f} MB > budget {TOTAL_BANDWIDTH_BUDGET_MB:.0f} MB, {factor:.2f}x büyütülüyor")
+    with _item_cfg_lock:
+        for lb in _item_cfg:
+            if _item_cfg[lb].get("enabled") and _item_cfg[lb].get("interval", 0) > 0:
+                new_interval = int(round(_item_cfg[lb]["interval"] * factor))
+                new_interval = max(60, min(86400, new_interval))
+                _item_cfg[lb]["interval"] = new_interval
+                if lb in _item_default:
+                    _item_default[lb]["interval"] = new_interval
+    _watch_cfg_save()
+    final = _estimate_monthly_bandwidth_mb()
+    print(f"[TAKIP] ✓ Düzeltme sonrası: {final:.0f} MB (%{final/TOTAL_BANDWIDTH_BUDGET_MB*100:.1f})")
     """Tüm kaynakların tahmini aylık bandwidth'i (MB). Budget kontrolü için."""
     with _item_cfg_lock:
         items = list(_item_cfg.items())
@@ -1939,23 +1960,47 @@ def _watch_defaults_diff():
 def _job_defaults_diff():
     return {k: v for k, v in _job_default.items() if v != _job_code_default.get(k)}
 
-            # Bütçe kontrolü — rollback mekanizması
+                        # Bütçe kontrolü — per-item min önerisiyle
             if TOTAL_BANDWIDTH_BUDGET_MB > 0:
-                # Bandwidth hesabını yap (mevcut _item_cfg üzerinden)
                 estimated = _estimate_monthly_bandwidth_mb()
                 if estimated > TOTAL_BANDWIDTH_BUDGET_MB:
-                    # Rollback: değişiklikleri geri al
+                    min_suggestions = {}
+                    # Değişen item'lar için min interval hesapla
+                    for lb, patch in (body.get("items") or {}).items():
+                        if lb not in _item_cfg:
+                            continue
+                        new_int = _item_cfg[lb].get("interval", 0)
+                        old_int = _snapshot_item_cfg.get(lb, {}).get("interval", 0)
+                        if new_int == old_int or not _item_cfg[lb].get("enabled", True) or new_int <= 0:
+                            continue
+                        estimated_without = estimated - (189843 / new_int)
+                        remaining_for_this = TOTAL_BANDWIDTH_BUDGET_MB - estimated_without
+                        if remaining_for_this <= 0:
+                            min_suggestions[lb] = "kapatılmalı"
+                        else:
+                            min_int = int(189843 / remaining_for_this) + 1
+                            min_int = max(60, min(86400, min_int))
+                            min_suggestions[lb] = min_int
+                    # Toplu "all" apply — tüm item'lar aynı anda
+                    if body.get("all") and "interval" in (body.get("all") or {}):
+                        if _item_cfg:
+                            min_int_all = int(len(_item_cfg) * 189843 / TOTAL_BANDWIDTH_BUDGET_MB) + 1
+                            min_int_all = max(60, min(86400, min_int_all))
+                            min_suggestions["(hepsi)"] = min_int_all
+                    # Rollback
                     _item_cfg.clear()
                     _item_cfg.update(_snapshot_item_cfg)
                     _job_cfg.clear()
                     _job_cfg.update(_snapshot_job_cfg)
+                    over = estimated - TOTAL_BANDWIDTH_BUDGET_MB
+                    error_msg = f"Tahmini aylık bandwidth {estimated:.0f} MB, budget {TOTAL_BANDWIDTH_BUDGET_MB:.0f} MB aşıyor (aşım: {over:.0f} MB)."
+                    if min_suggestions:
+                        parts = [f"{lb}: min {v}sn" if isinstance(v, int) else f"{lb}: {v}" for lb, v in min_suggestions.items()]
+                        error_msg += " " + " | ".join(parts)
                     return jsonify({
                         "ok": False,
-                        "errors": {"_bandwidth": [
-                            f"Tahmini aylık bandwidth {estimated} MB, budget {TOTAL_BANDWIDTH_BUDGET_MB} MB aşıyor. "
-                            f"Interval'ları artırın veya birkaç item'ı kapatın. "
-                            f"(HTML için kalan: ~{TOTAL_BANDWIDTH_BUDGET_MB - 380} MB — 380 MB sabit ek.)"
-                        ]}
+                        "errors": {"_bandwidth": [error_msg]},
+                        "min_intervals": min_suggestions,
                     }), 400
 def _watch_cfg_save():
     try:
@@ -1969,6 +2014,7 @@ def _watch_cfg_save():
 
 
 def _watch_cfg_load():
+        _validate_bandwidth_on_startup()
                # FORCE_ITEM_INTERVAL_SEC kaldırıldı — TOTAL_BANDWIDTH_BUDGET_MB kullanılıyor
     try:
         _cloud_restore(WATCH_CFG_FILE, CLOUD_NAMES["WATCH"])
