@@ -11,9 +11,6 @@ from bs4 import BeautifulSoup
 app = Flask(__name__)
 
 # --- ROUND KİLİDİ ÖNBELLEĞİ (Render, 3 saat, kullanıcı bazlı) ---
-# Aynı backend'i birden fazla oyuncu kullanabilir. Bu nedenle round kilidi
-# artık citizen ID ile ayrılır; bir oyuncunun kilidi diğer oyuncunun aramasını
-# veya deploy akışını durduramaz.
 API_SECRET = os.environ.get("API_SECRET", "")
 ROUND_LOCK_TTL_SECONDS = 3 * 3600
 _round_locks = {}
@@ -98,14 +95,12 @@ def empty_front_lock_claim():
     return jsonify({"claimed": True, "key": key, "ttlSeconds": ttl})
 
 
-# --- TELEGRAM (modul seviyesinde - hem bot_loop hem Flask route'lari kullanabilsin) ---
+# --- TELEGRAM ---
 TG_TOKEN = os.environ.get("TG_TOKEN", "BURAYA_TOKEN_KOYUN")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "BURAYA_CHAT_ID_KOYUN")
 TG_URL = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
 
 # --- ULTIMATE ASİSTAN LİSANS / ONAY SİSTEMİ ---
-# OWNER_CITIZEN_ID Render Environment'ta tanımlanmalıdır. Bu hesap her zaman
-# sınırsızdır; Telegram komutlarıyla süresi kısaltılamaz veya iptal edilemez.
 LICENSE_OWNER_CITIZEN_ID = re.sub(r"\D", "", os.environ.get("OWNER_CITIZEN_ID", "").strip())
 LICENSE_ADMIN_CHAT_ID = str(os.environ.get("LICENSE_ADMIN_CHAT_ID", TG_CHAT_ID)).strip()
 LICENSE_FILE = os.environ.get("LICENSE_FILE", "/tmp/ultimate_licenses.json")
@@ -114,16 +109,10 @@ _license_state = {"users": {}, "requests": {}}
 _license_lock = threading.Lock()
 _telegram_update_offset = 0
 
-
-
-# Tampermonkey scripti (tarayici tarafi) bu listeyi periyodik cekip kendi
-# panelinde gosterebilsin diye son bildirimleri hafizada tutuyoruz. Thread-safe
-# olmasi icin basit bir kilit kullaniyoruz.
 _recent_alerts = []
 _recent_alerts_lock = threading.Lock()
 MAX_RECENT_ALERTS = 30
 
-# --- Dosya yazma serialize kilitleri (concurrent save race'ini önler) ---
 _license_save_lock = threading.Lock()
 _rw_save_lock = threading.Lock()
 _act_save_lock = threading.Lock()
@@ -131,7 +120,6 @@ _watch_save_lock = threading.Lock()
 
 
 def _atomic_write_text(path, text, lock):
-    """Lock altında tmp dosyaya yazıp os.replace ile atomik taşı."""
     with lock:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -146,9 +134,6 @@ def _record_alert(text):
 
 
 def _send_tg_chat(chat_id, text, record=True):
-    """Belirli bir Telegram sohbetine mesaj gönderir.
-    parse_mode kaldırıldı (altçizgi/özel karakter parse hatalarını önler);
-    disable_web_page_preview eklendi (URL içeren mesajlarda büyük kartı engeller)."""
     if record:
         _record_alert(text)
     try:
@@ -164,7 +149,6 @@ def _send_tg_chat(chat_id, text, record=True):
 
 
 def send_tg(text):
-    """Owner/admin Telegram sohbetine genel bildirim gönderir."""
     _send_tg_chat(TG_CHAT_ID, text, record=True)
 
 
@@ -178,7 +162,6 @@ def _license_is_owner(citizen_id):
 
 
 def _resolve_user_chat_id(citizen_id):
-    """Owner ise TG_CHAT_ID, değilse kullanıcının /bagla ile bağladığı chat ID."""
     if not citizen_id:
         return None
     if _license_is_owner(citizen_id):
@@ -239,7 +222,6 @@ def _license_status(citizen_id):
 
 
 def _license_bind_telegram(citizen_id, chat_id):
-    """Lisanslı kullanıcının kendi Telegram sohbetini kullanıcı kaydına bağlar."""
     citizen_id = _license_citizen_id(citizen_id)
     chat_id = str(chat_id or "").strip()
     if not citizen_id or not chat_id:
@@ -445,12 +427,9 @@ def _telegram_license_loop():
 
 
 # ============ RW PAYLASILAN DURUM (per-citizen) ============
-# RW takibi (gecmis, bildirilenler, ilk kurulum bayragi) artik burada - Render
-# sunucusunda - ve CITIZEN_ID BAZLI tutuluyor. Boylece birden fazla oyuncu
-# birbirinin RW durumunu ezmez ve kilitleri birbirini engellemez.
-_rw_states = {}       # citizen_id -> {"alerted":{}, "history":{}, "cycles":{}, "occ":{}, "dbg":{}, "bootstrapped":bool}
+_rw_states = {}
 _rw_state_lock = threading.Lock()
-_rw_scan_locks = {}   # citizen_id -> {"owner": owner, "ts": ts}
+_rw_scan_locks = {}
 _rw_scan_lock_guard = threading.Lock()
 RW_LOCK_STALE_SECONDS = 90
 
@@ -484,13 +463,12 @@ def set_rw_state():
         for key in ("alerted", "history", "cycles", "occ", "dbg", "bootstrapped"):
             if key in body:
                 state[key] = body[key]
-    _rw_persist()   # kilit DISINDA: icinde kendi kilidini aliyor
+    _rw_persist()
     return jsonify({"ok": True})
 
 
 @app.route('/rw-state-bulk', methods=['POST'])
 def set_rw_state_bulk():
-    """Toplu geri yükleme. Body: {citizenId: state, ...}."""
     if not _check_api_secret():
         return jsonify({"error": "unauthorized"}), 401
     body = request.get_json(force=True, silent=True) or {}
@@ -617,7 +595,6 @@ def recent_alerts():
 
 @app.route('/user-alert', methods=['POST'])
 def user_alert():
-    """Ultimate Asistan gibi yetkili istemcilerden gelen Telegram alarmı."""
     if not _check_api_secret():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     body = request.get_json(force=True, silent=True) or {}
@@ -642,8 +619,7 @@ def user_alert():
 
 
 # ============ ENERJI TAHMINI (per-citizen) ============
-# Her kullanicinin kendi enerji state'i var; birbirlerini ezmiyorlar.
-_energy_states = {}   # citizen_id -> state dict
+_energy_states = {}
 _energy_lock = threading.Lock()
 
 
@@ -1138,7 +1114,6 @@ def bot_loop():
                 check_jobs()
                 last_job_check = now
 
-            # --- Enerji tahmini (per-citizen): dolma zamani geldiyse ---
             due_energy = []
             with _energy_lock:
                 for cid, st in _energy_states.items():
@@ -1808,7 +1783,8 @@ WATCH_FIELDS = {
 _item_cfg = {}
 _item_default = {}
 _item_status = {}
-_item_cfg_lock = threading.Lock()
+# RLock: _watch_state() ve bütçe kontrolü aynı thread içinde üst üste _estimate_monthly_bandwidth_mb() çağırıyor
+_item_cfg_lock = threading.RLock()
 _item_hb = [0.0]
 JOB_FIELDS = {
     "interval": (60, 86400), "min_overtime": (0, 1000), "min_net": (0, 1e9), "rise_pct": (0, 1000),
@@ -1819,6 +1795,7 @@ _job_status = {}
 _item_code_default = {}
 _job_code_default = {}
 _item_step_ref = [None]
+
 
 def _estimate_monthly_bandwidth_mb():
     """Tüm kaynakların tahmini aylık bandwidth'i (MB). Budget kontrolü için."""
@@ -1861,7 +1838,8 @@ def _validate_bandwidth_on_startup():
     _watch_cfg_save()
     final = _estimate_monthly_bandwidth_mb()
     print(f"[TAKIP] ✓ Düzeltme sonrası: {final:.0f} MB (%{final/TOTAL_BANDWIDTH_BUDGET_MB*100:.1f})")
-   
+
+
 def _watch_clean(patch):
     clean, errs = {}, []
     if not isinstance(patch, dict):
@@ -1893,7 +1871,6 @@ def _watch_clean(patch):
             if k == "drop_pct" and 0 < x < 0.1:
                 errs.append("drop_pct: 0 (kapali) ya da en az 0.1 olmali")
                 continue
-                                                    # FORCE_ITEM_INTERVAL artık kullanılmıyor — panel serbest, bütçe kontrolü yeter
             clean[k] = int(round(x)) if k == "interval" else x
         elif k != "url":
             errs.append(f"{k}: bilinmeyen alan")
@@ -1961,48 +1938,7 @@ def _watch_defaults_diff():
 def _job_defaults_diff():
     return {k: v for k, v in _job_default.items() if v != _job_code_default.get(k)}
 
-                        # Bütçe kontrolü — per-item min önerisiyle
-            if TOTAL_BANDWIDTH_BUDGET_MB > 0:
-                estimated = _estimate_monthly_bandwidth_mb()
-                if estimated > TOTAL_BANDWIDTH_BUDGET_MB:
-                    min_suggestions = {}
-                    # Değişen item'lar için min interval hesapla
-                    for lb, patch in (body.get("items") or {}).items():
-                        if lb not in _item_cfg:
-                            continue
-                        new_int = _item_cfg[lb].get("interval", 0)
-                        old_int = _snapshot_item_cfg.get(lb, {}).get("interval", 0)
-                        if new_int == old_int or not _item_cfg[lb].get("enabled", True) or new_int <= 0:
-                            continue
-                        estimated_without = estimated - (189843 / new_int)
-                        remaining_for_this = TOTAL_BANDWIDTH_BUDGET_MB - estimated_without
-                        if remaining_for_this <= 0:
-                            min_suggestions[lb] = "kapatılmalı"
-                        else:
-                            min_int = int(189843 / remaining_for_this) + 1
-                            min_int = max(60, min(86400, min_int))
-                            min_suggestions[lb] = min_int
-                    # Toplu "all" apply — tüm item'lar aynı anda
-                    if body.get("all") and "interval" in (body.get("all") or {}):
-                        if _item_cfg:
-                            min_int_all = int(len(_item_cfg) * 189843 / TOTAL_BANDWIDTH_BUDGET_MB) + 1
-                            min_int_all = max(60, min(86400, min_int_all))
-                            min_suggestions["(hepsi)"] = min_int_all
-                    # Rollback
-                    _item_cfg.clear()
-                    _item_cfg.update(_snapshot_item_cfg)
-                    _job_cfg.clear()
-                    _job_cfg.update(_snapshot_job_cfg)
-                    over = estimated - TOTAL_BANDWIDTH_BUDGET_MB
-                    error_msg = f"Tahmini aylık bandwidth {estimated:.0f} MB, budget {TOTAL_BANDWIDTH_BUDGET_MB:.0f} MB aşıyor (aşım: {over:.0f} MB)."
-                    if min_suggestions:
-                        parts = [f"{lb}: min {v}sn" if isinstance(v, int) else f"{lb}: {v}" for lb, v in min_suggestions.items()]
-                        error_msg += " " + " | ".join(parts)
-                    return jsonify({
-                        "ok": False,
-                        "errors": {"_bandwidth": [error_msg]},
-                        "min_intervals": min_suggestions,
-                    }), 400
+
 def _watch_cfg_save():
     try:
         with _item_cfg_lock:
@@ -2015,8 +1951,6 @@ def _watch_cfg_save():
 
 
 def _watch_cfg_load():
-        _validate_bandwidth_on_startup()
-               # FORCE_ITEM_INTERVAL_SEC kaldırıldı — TOTAL_BANDWIDTH_BUDGET_MB kullanılıyor
     try:
         _cloud_restore(WATCH_CFG_FILE, CLOUD_NAMES["WATCH"])
         with open(WATCH_CFG_FILE) as f:
@@ -2069,7 +2003,7 @@ def _watch_state():
                               modified=any(cfg.get(k) != d.get(k) for k in cfg if k != "url"),
                               status=dict(_item_status.get(lb) or {})))
         job = dict(_job_cfg, default=dict(_job_default), modified=_job_cfg != _job_default, status=dict(_job_status))
-               estimated_bw = _estimate_monthly_bandwidth_mb()
+        estimated_bw = _estimate_monthly_bandwidth_mb()
         return {"ok": True, "now": time.time(), "heartbeat": _item_hb[0], "items": items, "job": job,
                 "limits": {k: list(v) for k, v in WATCH_FIELDS.items()},
                 "job_limits": {k: list(v) for k, v in JOB_FIELDS.items()}, "site_refresh_sec": 120,
@@ -2089,7 +2023,7 @@ def watch_config():
         body = request.get_json(force=True, silent=True) or {}
         errors, plan = {}, {}
         with _item_cfg_lock:
-                        _snapshot_item_cfg = {k: dict(v) for k, v in _item_cfg.items()}
+            _snapshot_item_cfg = {k: dict(v) for k, v in _item_cfg.items()}
             _snapshot_job_cfg = dict(_job_cfg)
             labels = list(_item_cfg)
             if isinstance(body.get("all"), dict):
@@ -2136,6 +2070,47 @@ def watch_config():
                     _item_default[lb] = dict(_item_cfg[lb])
                 _job_default.clear()
                 _job_default.update(_job_cfg)
+
+            # Bütçe kontrolü — per-item min önerisiyle
+            if TOTAL_BANDWIDTH_BUDGET_MB > 0:
+                estimated = _estimate_monthly_bandwidth_mb()
+                if estimated > TOTAL_BANDWIDTH_BUDGET_MB:
+                    min_suggestions = {}
+                    for lb, patch in (body.get("items") or {}).items():
+                        if lb not in _item_cfg:
+                            continue
+                        new_int = _item_cfg[lb].get("interval", 0)
+                        old_int = _snapshot_item_cfg.get(lb, {}).get("interval", 0)
+                        if new_int == old_int or not _item_cfg[lb].get("enabled", True) or new_int <= 0:
+                            continue
+                        estimated_without = estimated - (189843 / new_int)
+                        remaining_for_this = TOTAL_BANDWIDTH_BUDGET_MB - estimated_without
+                        if remaining_for_this <= 0:
+                            min_suggestions[lb] = "kapatılmalı"
+                        else:
+                            min_int = int(189843 / remaining_for_this) + 1
+                            min_int = max(60, min(86400, min_int))
+                            min_suggestions[lb] = min_int
+                    if body.get("all") and "interval" in (body.get("all") or {}):
+                        if _item_cfg:
+                            min_int_all = int(len(_item_cfg) * 189843 / TOTAL_BANDWIDTH_BUDGET_MB) + 1
+                            min_int_all = max(60, min(86400, min_int_all))
+                            min_suggestions["(hepsi)"] = min_int_all
+                    _item_cfg.clear()
+                    _item_cfg.update(_snapshot_item_cfg)
+                    _job_cfg.clear()
+                    _job_cfg.update(_snapshot_job_cfg)
+                    over = estimated - TOTAL_BANDWIDTH_BUDGET_MB
+                    error_msg = f"Tahmini aylık bandwidth {estimated:.0f} MB, budget {TOTAL_BANDWIDTH_BUDGET_MB:.0f} MB aşıyor (aşım: {over:.0f} MB)."
+                    if min_suggestions:
+                        parts = [f"{lb}: min {v}sn" if isinstance(v, int) else f"{lb}: {v}" for lb, v in min_suggestions.items()]
+                        error_msg += " " + " | ".join(parts)
+                    return jsonify({
+                        "ok": False,
+                        "errors": {"_bandwidth": [error_msg]},
+                        "min_intervals": min_suggestions,
+                    }), 400
+
         _watch_cfg_save()
     return jsonify(_watch_state())
 
