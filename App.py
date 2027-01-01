@@ -823,6 +823,7 @@ def bot_loop():
         _job_code_default.clear()
         _job_code_default.update(_job_default)
     _watch_cfg_load()
+        _validate_bandwidth_on_startup()
 
     HDR = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1820,7 +1821,26 @@ _job_code_default = {}
 _item_step_ref = [None]
 
 def _estimate_monthly_bandwidth_mb():
-    def _validate_bandwidth_on_startup():
+    """Tüm kaynakların tahmini aylık bandwidth'i (MB). Budget kontrolü için."""
+    with _item_cfg_lock:
+        items = list(_item_cfg.items())
+        job = dict(_job_cfg)
+    total_mb = 0.0
+    # HTML scraping — item'lar (75KB ortalama)
+    for lb, cfg in items:
+        if cfg.get("enabled") and cfg.get("interval", 0) > 0:
+            per_day = 86400.0 / cfg["interval"]
+            total_mb += per_day * 75.0 / 1024.0 * 30.0
+    # HTML scraping — iş ilanları (100KB)
+    if job.get("enabled") and job.get("interval", 0) > 0:
+        per_day = 86400.0 / job["interval"]
+        total_mb += per_day * 100.0 / 1024.0 * 30.0
+    # Sabit ekler (API, Gist backup, panel polling, energy/RW POST)
+    total_mb += 26.0 + 200.0 + 150.0 + 5.0
+    return round(total_mb, 1)
+
+
+def _validate_bandwidth_on_startup():
     """Bot başlarken bandwidth budget'ı aşıyorsa interval'ları orantılı büyüt."""
     if TOTAL_BANDWIDTH_BUDGET_MB <= 0:
         return
