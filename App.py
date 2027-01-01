@@ -1861,26 +1861,7 @@ def _validate_bandwidth_on_startup():
     _watch_cfg_save()
     final = _estimate_monthly_bandwidth_mb()
     print(f"[TAKIP] ✓ Düzeltme sonrası: {final:.0f} MB (%{final/TOTAL_BANDWIDTH_BUDGET_MB*100:.1f})")
-    """Tüm kaynakların tahmini aylık bandwidth'i (MB). Budget kontrolü için."""
-    with _item_cfg_lock:
-        items = list(_item_cfg.items())
-        job = dict(_job_cfg)
-    total_mb = 0.0
-    # HTML scraping — item'lar (75KB ortalama)
-    for lb, cfg in items:
-        if cfg.get("enabled") and cfg.get("interval", 0) > 0:
-            per_day = 86400.0 / cfg["interval"]
-            total_mb += per_day * 75.0 / 1024.0 * 30.0
-    # HTML scraping — iş ilanları (100KB)
-    if job.get("enabled") and job.get("interval", 0) > 0:
-        per_day = 86400.0 / job["interval"]
-        total_mb += per_day * 100.0 / 1024.0 * 30.0
-    # Sabit ekler:
-    total_mb += 26.0      # API activity
-    total_mb += 200.0     # Gist backup (force=False)
-    total_mb += 150.0     # Panel polling (ortalama)
-    total_mb += 5.0       # Energy/RW POST
-    return round(total_mb, 1)
+   
 def _watch_clean(patch):
     clean, errs = {}, []
     if not isinstance(patch, dict):
