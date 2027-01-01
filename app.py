@@ -823,7 +823,7 @@ def bot_loop():
         _job_code_default.clear()
         _job_code_default.update(_job_default)
     _watch_cfg_load()
-        _validate_bandwidth_on_startup()
+    _validate_bandwidth_on_startup()
 
     HDR = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
